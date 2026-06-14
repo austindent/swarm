@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# swarm-agent: launch a role-scoped Claude in THIS tmux pane, scoped to a project
+# directory; once Claude is genuinely ready, self-name it AND brief it with the
+# team roster so it skips the boot-up identity interview and comes up already
+# knowing its teammates (and thus able to coordinate without being walked through).
+#
+# On a restart where this role already has a session (transcript on the durable
+# ~/.claude bind mount), it RESUMES that session instead — full accumulated
+# context back, no re-briefing. See the session-id block below.
+#
+# Usage: swarm-agent <profile> <email> <dir> [roster]
+#   profile   tinyclaude profile (e.g. dev-lead)
+#   email     identity to claim (e.g. acorn2.lead@agents.internal)
+#   dir       working dir for the agent
+#   roster    comma-separated role=email — pm=..,lead=..,dev1=..,reviewer=..,design=..
+#
+# Readiness gating reuses agent-status:is_input_available (the `❯` + U+00A0 prompt)
+# so /rename and the briefing land on a real input prompt, never inside a startup
+# dialog. Per-pane + backgrounded, so nothing centrally blocks on startup timing.
+set -euo pipefail
+
+profile="${1:?usage: swarm-agent <profile> <email> <dir> [roster]}"
+email="${2:?usage: swarm-agent <profile> <email> <dir> [roster]}"
+dir="${3:-$PWD}"
+roster="${4:-}"
+pane="${TMUX_PANE:?swarm-agent must run inside a tmux pane}"
+
+cd "$dir" 2>/dev/null || echo "swarm-agent: warning — could not cd to $dir" >&2
+
+# Compose the bootstrap briefing from the roster (role=email,role=email,...).
+seed=""
+if [[ -n "$roster" ]]; then
+  team="${email%%.*}"
+  declare -A R=()
+  IFS=',' read -ra _pairs <<< "$roster"
+  for p in "${_pairs[@]}"; do R["${p%%=*}"]="${p#*=}"; done
+  seed="[swarm bootstrap] You are already provisioned and named — do NOT run the boot-up identity interview (do not ask the human for your name, team, or teammates, and do not re-run agent-register). Identity: ${email}. Team: ${team}. Roster — pm: ${R[pm]:-?}, lead: ${R[lead]:-?}, developer: ${R[dev1]:-?}, reviewer: ${R[reviewer]:-?}, designer: ${R[design]:-?}. Address teammates by these identities via the agent-message skill. Read ~/.claude/CLAUDE.md, then take up your role and wait for direction."
+fi
+
+# Resume across restarts. Derive a deterministic session id from the identity,
+# so a role's conversation — its full accumulated context — comes back verbatim
+# on the next container start. Claude stores the transcript at
+# ~/.claude/projects/<sanitized-cwd>/<session-id>.jsonl (the filename IS the id,
+# and the sanitized cwd is the path with every `/` turned into `-`), so "does a
+# prior session exist?" is an exact file-existence check. The id is the durable
+# resume key; /rename below still owns the human-facing name + pane title.
+sid="$(python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, sys.argv[1]))' "$email")"
+sess_file="${HOME}/.claude/projects/$(printf '%s' "$PWD" | tr / -)/${sid}.jsonl"
+claude_args=(--session-id "$sid")            # fresh: claim the id so we can resume it next time
+if [[ -f "$sess_file" ]]; then
+  # Prior session found — resume it. It already carries its identity, roster,
+  # and accumulated context, so suppress the bootstrap briefing. The watcher
+  # still re-asserts the pane title via /rename (idempotent on the same name).
+  claude_args=(--resume "$sid")
+  seed=""
+fi
+
+is_ready() {
+  local c
+  c=$(tmux capture-pane -t "$pane" -p 2>/dev/null | sed -e :a -e '/^[[:space:]]*$/{ $d; N; ba; }')
+  printf '%s\n' "$c" | tail -10 | grep -qP '^❯\x{00a0}($| )'
+}
+
+(
+  named=""
+  for _ in $(seq 1 120); do
+    sleep 1
+    [[ "$(tmux display-message -p -t "$pane" '#{pane_current_command}' 2>/dev/null || true)" == "claude" ]] || continue
+    is_ready || continue
+    if [[ -z "$named" ]]; then
+      tmux send-keys -t "$pane" "/rename $email" Enter
+      sleep 2
+      title=$(tmux display-message -p -t "$pane" '#{pane_title}' 2>/dev/null || true)
+      [[ "$title" == *"$email"* ]] || tmux send-keys -t "$pane" "/rename $email" Enter
+      named=1
+      [[ -n "$seed" ]] || break        # nothing to brief — done once named
+      continue                          # loop back: wait for ready again, then brief
+    fi
+    tmux send-keys -t "$pane" "$seed" Enter
+    break
+  done
+) >/dev/null 2>&1 &
+
+# Git identity for commits, injected as per-process config via GIT_CONFIG_* env
+# (git >=2.31). Why this and not GIT_AUTHOR_*/GIT_COMMITTER_*: those set the
+# author/committer but are INVISIBLE to `git config user.email` — a lead checked
+# git config, saw nothing, wrongly concluded "no identity," and stalled instead
+# of committing. GIT_CONFIG_* injects real user.name/user.email config, so the
+# agent's natural `git config` check shows the identity AND commits attribute
+# correctly. Per-process (env), so each agent keeps its own identity even though
+# all five share HOME=/root — a shared global/local gitconfig would clobber
+# across agents or bleed the last writer into the host's shared repo .git/config.
+# Highest config precedence, so it also overrides any [user] bled in via that
+# shared .git/config. Only the lead commits (classifiers block the rest), but
+# attributing every agent to its own identity is harmless and truthful. Derived
+# from the agent's identity (built from AGENT_DOMAIN, gitignored deployment
+# state) — nothing personal in tracked or global config, fork stays
+# round-trippable. Push uses a separate credential; this is provenance, not the
+# GitHub account that lands the work.
+export GIT_CONFIG_COUNT=2
+export GIT_CONFIG_KEY_0=user.name  GIT_CONFIG_VALUE_0="${email%@*}"
+export GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1="$email"
+
+exec tinyclaude "$profile" "${claude_args[@]}"

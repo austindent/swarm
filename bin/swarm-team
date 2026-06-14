@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# swarm-team: bring up a 5-role agent team in a new tmux window, scoped to a
+# project directory. The team is laid out as a single even row of 5 panes
+# (pm, lead, developer, reviewer, design), each an auto-naming swarm-agent.
+#
+# Usage: swarm-team <project-dir> [slug]
+#   project-dir   the codebase the team works on (panes start here, Claude trusts it)
+#   slug          identity prefix + (uppercased) Plane project key.
+#                 Defaults to the dir's basename, sanitised to [a-z0-9].
+#
+# Identity scheme: <slug>.<role>@$AGENT_DOMAIN. e.g. slug "dev" -> dev.lead@...,
+# project key DEV. The provisioned demo team uses slug "dev".
+#
+# Forward-compat: the per-pane unit (swarm-agent) and the role table below are
+# the reusable atoms. A future `swarm-grid` for the 5x2 two-team view builds two
+# of these rows (top/bottom) in one window, calling the same launch loop against
+# a pane range instead of a fresh window.
+set -euo pipefail
+
+AGENT_DOMAIN="${AGENT_DOMAIN:-agents.internal}"
+
+dir="${1:?usage: swarm-team <project-dir> [slug]}"
+dir="$(cd "$dir" 2>/dev/null && pwd)" || { echo "swarm-team: no such directory: $1" >&2; exit 1; }
+slug="${2:-$(basename "$dir" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')}"
+[[ -n "$slug" ]] || { echo "swarm-team: could not derive a slug from '$dir' — pass one explicitly" >&2; exit 1; }
+
+# role table:  "<profile> <roleslug>"   (profile is the role template; roleslug
+# is the identity local-part suffix; developer's slug is dev1 by convention)
+roles=(
+  "dev-pm pm"
+  "dev-lead lead"
+  "dev-developer dev1"
+  "dev-reviewer reviewer"
+  "dev-design design"
+)
+
+# --- 1) pre-trust the project dir so Claude doesn't prompt on first entry ---
+python3 - "$dir" <<'PY' || true
+import json, os, sys
+p = os.path.expanduser("~/.claude.json")
+try:
+    d = json.load(open(p))
+except Exception:
+    d = {}
+d.setdefault("projects", {}).setdefault(sys.argv[1], {})["hasTrustDialogAccepted"] = True
+json.dump(d, open(p, "w"), indent=2)
+PY
+
+# --- 2) ensure each role's identity is provisioned (idempotent, best-effort) ---
+for entry in "${roles[@]}"; do
+  # shellcheck disable=SC2086
+  set -- $entry; role="$2"; email="$slug.$role@$AGENT_DOMAIN"
+  if [[ ! -f "$HOME/.agents/$email/identity.env" ]]; then
+    echo "swarm-team: registering $slug.$role ..." >&2
+    agent-register "$slug.$role" >/dev/null 2>&1 || echo "  warn: agent-register failed for $slug.$role" >&2
+  fi
+  if [[ ! -f "$HOME/.agents/$email/plane.pat" ]]; then
+    AGENT_EMAIL="$email" agent-tracker auth init >/dev/null 2>&1 \
+      || echo "  warn: Plane auth init skipped for $email (create Plane project ${slug^^}?)" >&2
+  fi
+done
+
+# --- 3) lay out the row: window per project, 5 panes, each an auto-naming agent ---
+# Roster string (role=email,...) handed to every agent so each comes up knowing
+# its teammates and skips the boot-up identity interview (see swarm-agent).
+roster=""
+for entry in "${roles[@]}"; do
+  # shellcheck disable=SC2086
+  set -- $entry; roster+="${roster:+,}$2=$slug.$2@$AGENT_DOMAIN"
+done
+
+win="$slug"
+# first agent becomes the window's initial pane
+# shellcheck disable=SC2086
+set -- ${roles[0]}; tmux new-window -n "$win" -c "$dir" "swarm-agent $1 $slug.$2@$AGENT_DOMAIN '$dir' '$roster'"
+for entry in "${roles[@]:1}"; do
+  # shellcheck disable=SC2086
+  set -- $entry
+  tmux split-window -t "$win" -h -c "$dir" "swarm-agent $1 $slug.$2@$AGENT_DOMAIN '$dir' '$roster'"
+  tmux select-layout -t "$win" even-horizontal     # rebalance after each split
+done
+tmux select-pane -t "$win".1     # land focus on the PM — the human's seat (frames sprints, gates progress)
+echo "swarm-team: launched '$slug' team ($dir) — agents self-name + take their roster as they come up." >&2
