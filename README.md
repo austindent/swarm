@@ -1,63 +1,98 @@
-# dotfiles
+# swarm
 
-Personal config files.
+A multi-agent development environment: role-scoped `claude` agents that live in a
+Docker container and coordinate through tmux, with per-agent identity (Dex) and a
+shared ticket tracker (Plane). Your Mac is a thin client — the agents run in the
+container; you attach to drive them.
 
-## Setup
+> Forked from [`tcdent/dotfiles`](https://github.com/tcdent/dotfiles) — Travis built
+> this for a bare-metal Debian box; this fork containerizes it (Docker Desktop),
+> makes every personal value configurable, and adds a project-aware launcher. See
+> [`docs/contributing.md`](docs/contributing.md) for the fork relationship and how to
+> send improvements back upstream.
 
-```bash
-git clone <repo> ~/.config
+---
+
+## The model in one picture
+
+```
+  your Mac (thin client)                 agent-box container
+  ┌──────────────────┐   compose exec    ┌────────────────────────────────┐
+  │ terminal / tmux  │ ───────────────►  │ tmux  ← the message bus        │
+  │ attach           │                   │  ├ acorn2.pm     (claude)       │
+  └──────────────────┘                   │  ├ acorn2.lead   (claude)       │   ┌─────┐
+                                         │  ├ acorn2.dev1   (claude)  ◄────┼──►│ dex │
+   ~/Development  ─ bind mount ─────────►│  ├ acorn2.reviewer (claude)     │   ├─────┤
+   ~/.swarm  ─ durable agent state ─────►│  └ acorn2.design (claude)       │   │plane│
+                                         └────────────────────────────────┘   └─────┘
 ```
 
-Add to `~/.zshrc`:
+- **Agents are `claude` panes in one tmux server**, inside `agent-box`. tmux *is* the
+  bus: `agent-message` delivers by typing into a target pane.
+- **Per-project teams.** Each project gets 5 roles (pm · lead · developer · reviewer ·
+  designer), its own identities (`<slug>.<role>@<domain>`), and its own Plane project.
+- **Durable.** Identities, Claude state, the project registry, and Dex's DB live on the
+  Mac under `~/.swarm`, so they survive container rebuilds and Docker resets.
+
+## Prerequisites
+
+- Docker Desktop (Compose v2), running.
+- `secrets/agent.env` (git-ignored) — copy `.env.example` and fill in:
+  - `AGENT_DOMAIN` — any identity domain (e.g. `agents.internal`)
+  - `CLAUDE_CODE_OAUTH_TOKEN` — run `claude setup-token` on the Mac, paste it
+  - `AGENT_CLI_SECRET` — `openssl rand -hex 32`
+  - `PLANE_WORKSPACE_SLUG`, `PLANE_ADMIN_PAT` — after Plane is up (below)
+
+## Bring it up
+
 ```bash
-export PATH="$HOME/.config/bin:$PATH"
-export EDITOR='nvimw'
-export GIT_EDITOR='nvimw'
+# core loop + identity
+docker compose up -d
+
+# tracker (separate project, shared network)
+docker compose -p plane --env-file plane/plane.env \
+  -f plane/docker-compose.yml -f plane/docker-compose.agentnet.yml up -d
 ```
 
-Install dependencies:
+First run only: open `http://localhost:8080`, create your admin account + a workspace
+(note its slug → `PLANE_WORKSPACE_SLUG`), and mint an admin PAT → `PLANE_ADMIN_PAT`.
+
+## Drive it
+
 ```bash
-brew install neovim tmux neovim-remote ty lazydocker blueutil ruff
-rustup component add rust-analyzer
-rustup install nightly  # for rustfmt with group_imports
+docker compose exec -it agent-box tmux new -s work     # first time
+docker compose exec -it agent-box tmux attach -t work  # thereafter
 ```
 
-Optionally install esh for debugging codey's system template (codey has it built-in, but useful for testing). Use git version - brew is outdated:
-```bash
-curl -o ~/.local/bin/esh https://raw.githubusercontent.com/jirutka/esh/master/esh && chmod +x ~/.local/bin/esh
-```
+Inside tmux, **`Ctrl-b w`** opens the project picker: resume a project, attach a repo
+under `~/Development`, or create a new one. It stands up the 5-agent team and lands you
+on the **PM** — your seat. Tell the PM what you want built; it frames sprints and drives
+the lead, who routes the developer + reviewer. (You also talk to the **designer** to
+shape *what* gets built.) Detach with `Ctrl-b d` — the agents keep running.
 
-Set up agent symlinks. Claude Code and Codex read the **same** system prompt
-from `agent/SYSTEM.md` (one source of truth); Claude's settings are symlinked
-into `~/.claude/` as well:
-```bash
-mkdir -p ~/.claude ~/.codex
-# shared system prompt → both tools
-ln -sf ~/.config/agent/SYSTEM.md ~/.claude/CLAUDE.md
-ln -sf ~/.config/agent/SYSTEM.md ~/.codex/AGENTS.md
-# Claude Code settings
-ln -sf ~/.config/claude/settings.json ~/.claude/settings.json
-```
+→ Full walkthrough: [`docs/operating.md`](docs/operating.md).
 
-## What's Here
+## Repo layout
 
-- **nvim/** - Neovim config with lazy.nvim, treesitter, LSP (Python, Rust), copilot, AI diagnostics
-- **tmux/** - tmux config with workspaces:
-  - `prefix + w` - dev workspace (nvim + 4 shells)
-  - `prefix + e` - stats workspace (btop, lazypodman, logs)
-  - `prefix + : respawn-pane -k` - restart a pane
-- **ghostty/** - Terminal colors and settings, display switching (see [ghostty/README.md](ghostty/README.md))
-- **agent/** - Shared agent system prompt (`SYSTEM.md`) + skills; symlinked into both `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`
-- **claude/** - Claude Code `settings.json` (symlinked to `~/.claude/settings.json`)
-- **bin/** - Helper scripts:
-  - `nvims` - Open file in current nvim session
-  - `nvimw` - Same but waits (for git commits)
-  - `dock` / `undock` - Switch Ghostty settings for external/laptop display
-  - `ghostty-reload-config` - Reload Ghostty config
-  - `lazypodman` - lazydocker wrapper for Podman
-  - `release` - Disconnect Bluetooth keyboard/mouse (for switching to another paired Mac)
-- **rustfmt/** - Rust formatting config (uses nightly for `group_imports`)
+| Path | What |
+|------|------|
+| `agent-box/` | Dockerfile + entrypoint for the box the agents live in |
+| `docker-compose.yaml` | agent-box + dex (Plane is `plane/`, joined on `agentnet`) |
+| `dex/`, `plane/` | identity (Dex) + tracker (Plane) service configs |
+| `bin/` | the toolchain: `swarm`, `swarm-team`, `swarm-agent`, `agent-message`, `agent-register`, `agent-tracker`, `tinyclaude`, … |
+| `agent/` | shared system prompt (`SYSTEM.md`) + agent skills |
+| `tinyclaude/profiles/` | the role definitions (pm, lead, developer, reviewer, design) |
+| `tmux/`, `nvim/`, `ghostty/`, `claude/`, `rustfmt/` | the underlying dev-env config |
 
-## nvim + tmux Integration
+## The dotfiles underneath
 
-tmux starts nvim with a socket (`/tmp/nvim-<session>.sock`). The `nvims`/`nvimw` scripts connect to that socket, so files opened from terminal panes appear in the running nvim instance.
+This is still a dotfiles repo — the `nvim/`, `tmux/`, `ghostty/`, and `claude/` configs
+are mounted into `agent-box` at `~/.config` and used by the agents (and usable on a host
+directly: `git clone <repo> ~/.config`, add `~/.config/bin` to `PATH`). `prefix + e`
+gives a stats workspace; `nvims`/`nvimw` open files in the running nvim over a socket.
+
+## Docs
+
+- [`docs/operating.md`](docs/operating.md) — driving the team: roles, project lifecycle, tickets, multi-client.
+- [`docs/architecture.md`](docs/architecture.md) — how it's wired and *why*: topology, durability, the load-bearing details.
+- [`docs/contributing.md`](docs/contributing.md) — the fork relationship + contributing back to upstream.
