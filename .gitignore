@@ -24,6 +24,15 @@
 !irssi/**
 !tinyclaude/
 !tinyclaude/**
+# Docker standup (swarm fork): compose project + service configs
+!agent-box/
+!agent-box/**
+!dex/
+!dex/**
+!plane/
+!plane/**
+!docs/
+!docs/**
 
 # Ignore irssi credentials and logs
 irssi/startup
@@ -32,7 +41,13 @@ irssi/logs/
 # And these files
 !.gitignore
 !README.md
+!docker-compose.yaml
+!.env.example
 
 # Re-ignore credentials inside otherwise-tracked dirs
 agent-tracker/secrets.env
 codey/auth.json
+# secrets/ holds the real ~/.env (tokens, PATs) — never track it.
+secrets/
+# Plane's env carries its SECRET_KEY + db creds — track only the .example.
+plane/plane.env

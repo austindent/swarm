@@ -49,28 +49,40 @@ import httpx
 
 # --- embedded config -----------------------------------------------------
 
-PLANE_API_URL = "https://api.tracker.a10k.co"
-DEFAULT_WORKSPACE_SLUG = "a10k"
 
-# Workspace-admin PAT used only to grant project memberships during auth init.
-# Never loaded into agent context — agent-tracker reads it on demand from
-# ~/.env (single-source env file; house convention since 2026-04-23). Issued
-# to the dedicated admin.plane@a10k.internal service account (workspace role 20).
-def _load_admin_pat() -> str | None:
+def _load_env_file() -> None:
+    """Hydrate os.environ from ~/.env for keys not already set.
+
+    agent-tracker runs under `uv run` and does not inherit a sourced ~/.env the
+    way the bash tools do, so we read the same single-source env file (house
+    convention since 2026-04-23) into the process environment. An explicit
+    environment value always wins over the file, so exports still override.
+    """
     path = Path.home() / ".env"
     if not path.is_file():
-        return None
+        return
     for line in path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, _, v = line.partition("=")
-        if k.strip() == "PLANE_ADMIN_PAT":
-            return v.strip()
-    return None
+        k, v = k.strip(), v.strip()
+        if k and k not in os.environ:
+            os.environ[k] = v
 
 
-PLANE_ADMIN_PAT: str | None = _load_admin_pat()
+_load_env_file()
+
+# Identity domain + Plane endpoints, routed through the environment / ~/.env so
+# nothing is hardcoded to one deployment. Defaults keep a bare checkout usable.
+AGENT_DOMAIN = os.environ.get("AGENT_DOMAIN", "agents.internal")
+PLANE_API_URL = os.environ.get("PLANE_API_URL", "")
+DEFAULT_WORKSPACE_SLUG = os.environ.get("PLANE_WORKSPACE_SLUG", "workspace")
+
+# Workspace-admin PAT used only to grant project memberships during auth init.
+# Never loaded into agent context — read on demand from the env hydrated above.
+# Issued to the dedicated admin.plane@<domain> service account (workspace role 20).
+PLANE_ADMIN_PAT: str | None = os.environ.get("PLANE_ADMIN_PAT") or None
 
 # --- exit codes ----------------------------------------------------------
 
@@ -81,7 +93,7 @@ EXIT_AUTH_ERROR = 3
 
 # --- identity discovery --------------------------------------------------
 
-IDENTITY_RE = re.compile(r"[a-zA-Z0-9._-]+@a10k\.internal")
+IDENTITY_RE = re.compile(rf"[a-zA-Z0-9._-]+@{re.escape(AGENT_DOMAIN)}")
 
 
 def discover_identity() -> str:
@@ -111,7 +123,7 @@ def discover_identity() -> str:
 
     raise click.ClickException(
         "could not determine caller identity — set AGENT_EMAIL or run inside "
-        "a tmux pane tagged with an @a10k.internal identity"
+        "a tmux pane tagged with an @agents.internal identity"
     )
 
 
@@ -226,7 +238,7 @@ def preview(action: str, **fields: Any) -> dict[str, Any]:
 
 
 def derive_project_ident(email: str) -> str:
-    """mgmt.arch@a10k.internal → 'MGMT'. Project identifier derived from the
+    """mgmt.arch@agents.internal → 'MGMT'. Project identifier derived from the
     project-component of the agent's identity (local-part before first dot)."""
     return email.split("@", 1)[0].split(".", 1)[0].upper()
 
@@ -246,7 +258,7 @@ def resolve_project_uuid(
     return match["id"] if match else None
 
 
-TICKET_ID_RE = re.compile(r"^([A-Z]+)-(\d+)$")
+TICKET_ID_RE = re.compile(r"^([A-Z0-9]+)-(\d+)$")  # keys may contain digits (e.g. ACORN2)
 
 
 def resolve_user_uuid(
@@ -308,7 +320,7 @@ def resolve_ticket(
     workspace_slug: str = DEFAULT_WORKSPACE_SLUG,
 ) -> tuple[str, str]:
     """Parse 'MGMT-2' → (project_uuid, issue_uuid). Raises on failure."""
-    match = TICKET_ID_RE.match(ticket_id)
+    match = TICKET_ID_RE.match(ticket_id.strip().upper())
     if not match:
         raise click.ClickException(
             f"bad ticket id {ticket_id!r}; expected <PROJECT>-<number>, e.g. MGMT-42"
@@ -656,7 +668,7 @@ def ticket_promote(ctx: click.Context, ticket_id: str, sprint_id: str) -> None:
 def ticket_assign(ctx: click.Context, ticket_id: str, assignee: str) -> None:
     """Assign a ticket to an agent. (planner role)
 
-    ASSIGNEE is an agent identity like mgmt.design@a10k.internal. Replaces
+    ASSIGNEE is an agent identity like mgmt.design@agents.internal. Replaces
     the assignee set — the ticket has a single owner after this call.
     """
     if "@" not in assignee:
@@ -933,10 +945,12 @@ def sprint_status(ctx: click.Context, sprint_id: str) -> None:
 @click.option("--force", is_flag=True, help="Re-mint even if a PAT is already stored.")
 @click.pass_context
 def auth_init(ctx: click.Context, force: bool) -> None:
-    """Bootstrap Plane credentials via OIDC and store a permanent PAT.
+    """Bootstrap Plane credentials and store a permanent PAT.
 
-    Drives the OIDC auth-code flow using your Dex credentials from
-    identity.env, mints a never-expiring Plane PAT, and writes it to
+    Establishes a Plane session using the agent's Dex-issued identity as native
+    email/password credentials (Community Plane has no OIDC — that's Pro/Business
+    only), ensures workspace + project membership (minting/accepting an invite
+    via the admin PAT), mints a never-expiring PAT, and writes it to
     ~/.agents/<email>/plane.pat. Run once per host per agent.
     """
     identity = ctx.obj["identity"]
@@ -949,36 +963,55 @@ def auth_init(ctx: click.Context, force: bool) -> None:
         )
 
     try:
-        with httpx.Client(follow_redirects=True, timeout=30.0) as c:
-            # Kick off OIDC at Plane and follow redirects into Dex's login form.
-            r = c.get(f"{PLANE_API_URL}/auth/oidc/")
-            if "/auth/local/login" not in str(r.url):
+        # follow_redirects=False on purpose: Plane's sign-in/up answer 302 to
+        # WEB_URL (e.g. http://localhost:8080), which is NOT resolvable from
+        # inside agent-box. The session cookie is set on the 302 itself, so we
+        # never need to follow it — every other call is a direct JSON API hit.
+        with httpx.Client(follow_redirects=False, timeout=30.0) as c:
+            base = PLANE_API_URL
+
+            def csrf_headers() -> dict:
+                # get-csrf-token sets the cookie; the same value goes in the header.
+                tok = c.cookies.get("csrftoken")
+                if not tok:
+                    c.get(f"{base}/auth/get-csrf-token/")
+                    tok = c.cookies.get("csrftoken")
+                if not tok:
+                    raise click.ClickException("could not obtain csrftoken from Plane")
+                return {"X-CSRFToken": tok, "Referer": f"{base}/"}
+
+            def authed_uuid() -> str | None:
+                m = c.get(f"{base}/api/users/me/")
+                return m.json().get("id") if m.status_code == 200 else None
+
+            # --- session via Plane-native email/password ---
+            # Community Plane has no OIDC (Pro/Business only), so we use the
+            # Dex-issued identity AS the agent's Plane credentials: sign in if the
+            # account exists, otherwise sign up. Idempotent bootstrap.
+            c.get(f"{base}/auth/get-csrf-token/")
+            creds = {"email": email, "password": identity["AGENT_PASSWORD"]}
+            c.post(f"{base}/auth/sign-in/", data=creds, headers=csrf_headers())
+            user_uuid = authed_uuid()
+            if not user_uuid:
+                c.post(f"{base}/auth/sign-up/", data=creds, headers=csrf_headers())
+                user_uuid = authed_uuid()
+            if not user_uuid:
                 raise click.ClickException(
-                    f"expected Dex login form, landed at {r.url}"
+                    "Plane local auth failed (sign-in and sign-up both left the "
+                    "session unauthenticated) — check email/password and that "
+                    "email-password auth is enabled on the instance."
                 )
 
-            # POST credentials; httpx follows through Plane's callback to the landing page.
-            r = c.post(
-                str(r.url),
-                data={"login": email, "password": identity["AGENT_PASSWORD"]},
-            )
-            if r.status_code != 200:
-                raise click.ClickException(
-                    f"post-login landing returned {r.status_code}: {r.text[:200]}"
-                )
-            csrf = c.cookies.get("csrftoken")
-            if not csrf:
-                raise click.ClickException("csrftoken cookie missing after login")
+            # --- workspace membership (replaces OIDC auto-provisioning) ---
+            # Admin PAT mints an invitation; this session accepts it. No-op if
+            # already a member or no admin PAT configured.
+            _ensure_workspace_membership(c, email, csrf_headers)
 
-            session_headers = {"X-CSRFToken": csrf, "Referer": f"{PLANE_API_URL}/"}
-
-            # Mark the user as fully onboarded so workspace admins can see them in
-            # member pickers. Without this, Plane treats the user as mid-wizard
-            # and hides them from admin UIs.
+            # Mark onboarded so admins see the agent in member pickers.
             r = c.patch(
-                f"{PLANE_API_URL}/api/users/me/onboard/",
+                f"{base}/api/users/me/onboard/",
                 json={"is_onboarded": True},
-                headers=session_headers,
+                headers=csrf_headers(),
             )
             if r.status_code != 200:
                 raise click.ClickException(
@@ -987,21 +1020,19 @@ def auth_init(ctx: click.Context, force: bool) -> None:
 
             # Mint a never-expiring PAT via the authenticated session.
             r = c.post(
-                f"{PLANE_API_URL}/api/users/api-tokens/",
+                f"{base}/api/users/api-tokens/",
                 json={
                     "label": "agent-tracker",
                     "description": f"permanent PAT for agent-tracker ({email})",
                     "expired_at": None,
                 },
-                headers=session_headers,
+                headers=csrf_headers(),
             )
             if r.status_code != 201:
                 raise click.ClickException(
                     f"PAT creation failed ({r.status_code}): {r.text[:300]}"
                 )
-            pat_data = r.json()
-            token = pat_data["token"]
-            user_uuid = pat_data["user"]
+            token = r.json()["token"]
     except httpx.HTTPError as e:
         raise click.ClickException(f"auth init failed: {e}") from e
 
@@ -1028,6 +1059,61 @@ def auth_init(ctx: click.Context, force: bool) -> None:
         },
         as_json=ctx.obj["as_json"],
     )
+
+
+def _ensure_workspace_membership(client, email: str, csrf_headers) -> str:
+    """Ensure the agent is a member of DEFAULT_WORKSPACE_SLUG.
+
+    Community Plane has no OIDC auto-provisioning, so we replicate what SSO would
+    have done: the admin PAT mints a workspace invitation and the agent's own
+    authenticated session accepts it. Idempotent — a no-op if already a member.
+    Warns (never raises) when no admin PAT is available; the caller's later
+    project grant / ticket writes will then surface the missing membership.
+    """
+    base = PLANE_API_URL
+    slug = DEFAULT_WORKSPACE_SLUG
+
+    r = client.get(f"{base}/api/users/me/workspaces/")
+    if r.status_code == 200 and any(w.get("slug") == slug for w in r.json()):
+        return "already a member"
+
+    if not PLANE_ADMIN_PAT:
+        click.echo(
+            "warn: not a workspace member and no PLANE_ADMIN_PAT to self-invite; "
+            "an admin must add you before ticket writes succeed.",
+            err=True,
+        )
+        return "no admin PAT"
+
+    # Admin mints the invitation (idempotent — ignore an 'already invited' reply).
+    httpx.post(
+        f"{base}/api/v1/workspaces/{slug}/invitations/",
+        json={"email": email, "role": 15},
+        headers={"X-Api-Key": PLANE_ADMIN_PAT},
+        timeout=15.0,
+    )
+
+    # Agent session lists its pending invitations for this workspace and accepts.
+    r = client.get(f"{base}/api/users/me/workspaces/invitations/")
+    pending = [
+        inv["id"]
+        for inv in (r.json() if r.status_code == 200 else [])
+        if inv.get("workspace", {}).get("slug") == slug and not inv.get("accepted")
+    ]
+    if not pending:
+        return "invite pending (none acceptable)"
+    r = client.post(
+        f"{base}/api/users/me/workspaces/invitations/",
+        json={"invitations": pending},
+        headers=csrf_headers(),
+    )
+    if r.status_code not in (200, 204):
+        click.echo(
+            f"warn: invitation accept returned {r.status_code}: {r.text[:200]}",
+            err=True,
+        )
+        return f"accept {r.status_code}"
+    return "joined"
 
 
 def _grant_project_membership(email: str, agent_pat: str, user_uuid: str) -> str:

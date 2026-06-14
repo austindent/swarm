@@ -1,0 +1,25 @@
+# Overlay: join Plane's `api` service to the shared external `agentnet` so
+# agent-box (the `swarm` compose project) can reach it by name as `plane-api`.
+#
+# Plane's base compose declares no explicit networks, so every service sits on
+# the project default network. We attach ONLY `api` to agentnet as well (it is
+# the REST/auth backend agent-tracker talks to) — keeping it on `default` too so
+# it still reaches plane-db/redis/mq/minio. Other Plane services stay internal.
+#
+# Bring up (separate project, shared net):
+#   docker compose -p plane --env-file plane/plane.env \
+#     -f plane/docker-compose.yml -f plane/docker-compose.agentnet.yml up -d
+#
+# Then set in secrets/agent.env:  PLANE_API_URL=http://plane-api:8000
+networks:
+  agentnet:
+    external: true
+    name: agentnet
+
+services:
+  api:
+    networks:
+      default: {}
+      agentnet:
+        aliases:
+          - plane-api

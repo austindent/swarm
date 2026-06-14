@@ -39,7 +39,7 @@ The three read commands split by volatility so you only re-load what actually ch
     agent-tracker ticket promote <id> <sprint-id>
     agent-tracker ticket assign <id> <agent-identity>
 
-`<agent-identity>` is an email like `mgmt.design@a10k.internal` or `win10.setup@slomp.internal` — the domain depends on where the target agent is registered (see the `agent-identity` skill).
+`<agent-identity>` is an email like `mgmt.design@agents.internal` or `win10.setup@slomp.internal` — the domain depends on where the target agent is registered (see the `agent-identity` skill).
 
 ## Conventions
 
@@ -66,7 +66,7 @@ Every level supports `--help`:
 When writing about a ticket outside of agent-tracker's own verbs — in messages, comments, summaries — use one of two forms:
 
 - **Agent-to-agent / internal**: bare tag. `MGMT-14`, `CAT-11`. Short, no URL noise.
-- **Human-facing (messages to Travis, status summaries, anything a human reads)**: markdown link. `[MGMT-14](https://tracker.a10k.co/t/MGMT-14)`. The reader clicks through instead of navigating manually.
+- **Human-facing (messages to the human, status summaries, anything a human reads)**: markdown link. `[MGMT-14](https://tracker.example.com/t/MGMT-14)`. The reader clicks through instead of navigating manually.
 
 The `/t/<ID>` route is a server-side redirect to the ticket's canonical page — construct the URL from the identifier directly, no UUID lookup needed. If you're unsure who reads the output, include the link.
 

@@ -7,13 +7,17 @@
 #   agent-message send <target> <message>          # send a message to a peer
 #   agent-message lookup <identity>                # resolve identity -> Claude Code transcript UUID
 #
-# Targets may be agent identities (<id>@a10k.internal), tmux addresses
-# (session:window.pane), or the two@a10k.co alias. Cross-host routing is
+# Targets may be agent identities (<id>@agents.internal), tmux addresses
+# (session:window.pane), or the two@example.co alias. Cross-host routing is
 # driven by ~/.config/agent-message/hosts; see full --help for scope details.
 
 set -euo pipefail
 
 HOSTS_FILE="${AGENT_MESSAGE_HOSTS:-$HOME/.config/agent-message/hosts}"
+# Identity domain. Single source of truth is $AGENT_DOMAIN (set in ~/.env or
+# the launching environment); falls back to the house default when unset so
+# behavior is unchanged on a box that hasn't exported it.
+AGENT_DOMAIN="${AGENT_DOMAIN:-agents.internal}"
 
 # --- Helpers ---
 
@@ -35,7 +39,7 @@ die() { echo "error: $*" >&2; exit 1; }
 # string with an optional port.
 #
 # Examples:
-#   localhost                 a10k.internal
+#   localhost                 agents.internal
 #   slomp@host2.local         otherdomain.internal
 #   slomp@host3.local:2222    third.internal                # nonstandard SSH port
 
@@ -116,16 +120,16 @@ lookup_identity() {
 # The `|| true` swallows grep's non-zero exit when no match is found
 # (otherwise set -euo pipefail would abort the caller).
 identity_from_title() {
-  echo "$1" | grep -oE '[a-zA-Z0-9._-]+@a10k\.internal' | head -1 || true
+  echo "$1" | grep -oE "[a-zA-Z0-9._-]+@${AGENT_DOMAIN//./\\.}" | head -1 || true
 }
 
 # Reverse lookup: tmux address → identity (email).
 #
 # Mirrors resolve_target's branch structure:
-#   1. Explicit address aliases (e.g. two:2.1 → two@a10k.co). Kept in sync
+#   1. Explicit address aliases (e.g. two:2.1 → two@example.co). Kept in sync
 #      with the forward aliases in resolve_target — any new cross-org entry
 #      lands in both places.
-#   2. Standard path: extract @a10k.internal identity from pane_title via
+#   2. Standard path: extract @agents.internal identity from pane_title via
 #      identity_from_title.
 # Returns empty string if neither matches.
 reverse_identity() {
@@ -210,10 +214,10 @@ resolve_target() {
     return 0
   fi
 
-  # NOTE: two@a10k.co was previously a hardcoded alias → two:2.1 (local
+  # NOTE: two@example.co was previously a hardcoded alias → two:2.1 (local
   # tmux delivery). Removed per MGMT-37 — Two now receives ALL messages
-  # through the HTTP relay endpoint. Route a10k.co domain via the hosts
-  # file entry: http://localhost:8787  a10k.co
+  # through the HTTP relay endpoint. Route example.co domain via the hosts
+  # file entry: http://localhost:8787  example.co
 
   # Identity by domain. The hosts file is the source of truth for all
   # reachable domains, including this host (via the 'localhost' entry).
@@ -618,12 +622,12 @@ Scopes:
   network    every pane on every host in the hosts file (cross-host fan-out)
 
 Address formats accepted by send:
-  <identity>@a10k.internal                 agent identity (preferred)
+  <identity>@agents.internal                 agent identity (preferred)
   session:window.pane                      tmux address (e.g. mgmt:2.7)
-  two@a10k.co                              routed via hosts file (HTTP relay or local)
+  two@example.co                              routed via hosts file (HTTP relay or local)
 
 Examples:
-  agent-message send mgmt.design@a10k.internal "can you review ticket ABC-42?"
+  agent-message send mgmt.design@agents.internal "can you review ticket ABC-42?"
   agent-message send mgmt:2.4 "tail the build log and report back"
 EOF
     ;;

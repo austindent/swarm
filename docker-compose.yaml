@@ -1,0 +1,75 @@
+# swarm — Docker Compose project of sibling containers.
+#
+#   agent-box : Debian box where the agents (claude panes in one tmux) live.
+#   dex       : Tier-1 identity (gRPC 5557 / http 5556), consumed by agent-register.
+#   plane     : Tier-2 tracker — brought in via a SEPARATE compose file on this
+#               same network (see plane/ + Phase 5). Not defined here.
+#
+# Services reach each other by name on `agentnet`. agent-mail is intentionally
+# absent (deprecated). The Mac is a thin client: `docker compose exec -it
+# agent-box tmux attach`.
+name: swarm
+
+services:
+  agent-box:
+    build:
+      context: ./agent-box
+    image: swarm/agent-box
+    container_name: agent-box
+    hostname: agent-box
+    init: true
+    tty: true
+    stdin_open: true
+    networks: [agentnet]
+    environment:
+      # AGENT_DOMAIN (+ all personal values) come from secrets/agent.env via
+      # env_file — kept out of this tracked file so nothing personal is committed.
+      # Keep the hosts file off the bind-mounted repo so the working tree stays clean.
+      AGENT_MESSAGE_HOSTS: "/root/.agent/agent-message/hosts"
+      REPO_DIR: "/root/.config"
+    env_file:
+      # Secrets + endpoint overrides. Injected into the process env (so claude
+      # sees CLAUDE_CODE_OAUTH_TOKEN, scripts see AGENT_DOMAIN/DEX_*/PLANE_*) and
+      # ALSO bind-mounted to /root/.env below (agent-register `source`s that file).
+      - ./secrets/agent.env
+    volumes:
+      - .:/root/.config                       # the repo IS ~/.config (README.md)
+      - ./secrets/agent.env:/root/.env:ro     # owner-readable ~/.env (agent-register)
+      # Durable agent state on the HOST (~/.swarm), not Docker volumes — survives
+      # `docker compose down -v` / Desktop resets. Restores the bare-metal durability.
+      - ${HOME}/.swarm/agents:/root/.agents              # per-agent identity.env + plane.pat
+      - ${HOME}/.swarm/claude:/root/.claude              # auth + sessions + onboarding
+      - ${HOME}/.swarm/projects:/root/.swarm/projects    # project registry (swarm CLI)
+      # Local projects, mounted broadly so switching project = cd (no rebuild) and
+      # agents can read across repos for cross-cutting concepts. Override the root
+      # via SWARM_PROJECTS_ROOT in your shell / a compose .env.
+      - ${SWARM_PROJECTS_ROOT:-${HOME}/Development}:/root/Development
+    # No host ports: the Mac attaches via `compose exec`, not a published port.
+
+  dex:
+    image: ghcr.io/dexidp/dex:v2.41.1
+    container_name: dex
+    hostname: dex
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    # The image runs as uid 1001, but the fresh named volume at /data is
+    # root-owned, so dex can't create the sqlite db. Run as root for this
+    # single-box identity service (db then owned by root; fine for a dev box
+    # and a future bare-metal move).
+    user: "0:0"
+    networks: [agentnet]
+    env_file:
+      - ./secrets/agent.env                   # provides $AGENT_CLI_SECRET for config.yaml
+    volumes:
+      - ./dex/config.yaml:/etc/dex/config.yaml:ro
+      - ${HOME}/.swarm/dex:/data               # password DB on host (durable with identities)
+    restart: unless-stopped
+    # gRPC 5557 + http 5556 stay in-network; agent-box uses dex:5557 / http://dex:5556/dex.
+
+networks:
+  agentnet:
+    name: agentnet
+    driver: bridge
+
+# No named volumes: agent identities, Claude state, the registry, and Dex's DB
+# all live under the host's ~/.swarm (durable per host). Plane keeps its own
+# volumes in plane/docker-compose.yml.

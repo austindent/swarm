@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+# swarm: project-aware entry point for the agent team.
+#
+# A small per-host registry (flat JSON under /root/.swarm/projects, bind-mounted
+# from the Mac's ~/.swarm) maps a project name -> its directory, Plane project,
+# and agent roster. `swarm` resumes a known project, attaches an existing
+# directory, or creates a new one — then hands off to `swarm-team` to lay out
+# and launch the agents.
+#
+# Usage:
+#   swarm                 interactive picker (resume / attach / new)
+#   swarm <name>          resume <name>; if unknown, offer to create/attach it
+#   swarm ls              list registered projects
+#   swarm rm <name>       forget <name> (does not touch the dir or Plane)
+#
+# The registry holds environment/workstation config (your Plane project, your
+# agent identities) — deliberately NOT committed into project repos.
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+REG_DIR = Path("/root/.swarm/projects")
+PROJECTS_ROOT = Path("/root/Development")
+ROLES = [  # (roleslug, tinyclaude profile)
+    ("pm", "dev-pm"),
+    ("lead", "dev-lead"),
+    ("dev1", "dev-developer"),
+    ("reviewer", "dev-reviewer"),
+    ("design", "dev-design"),
+]
+
+
+# --- environment (mirror agent-tracker: hydrate from ~/.env if not in env) ---
+def load_env():
+    p = Path.home() / ".env"
+    if p.is_file():
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            os.environ.setdefault(k.strip(), v.strip())
+
+
+load_env()
+AGENT_DOMAIN = os.environ.get("AGENT_DOMAIN", "agents.internal")
+PLANE_API_URL = os.environ.get("PLANE_API_URL", "")
+WORKSPACE = os.environ.get("PLANE_WORKSPACE_SLUG", "")
+ADMIN_PAT = os.environ.get("PLANE_ADMIN_PAT", "")
+
+
+def slugify(name):
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def roster_for(slug):
+    return [
+        {"role": r, "profile": prof, "email": f"{slug}.{r}@{AGENT_DOMAIN}"}
+        for r, prof in ROLES
+    ]
+
+
+# --- registry ---
+def reg_path(name):
+    return REG_DIR / f"{name}.json"
+
+
+def list_projects():
+    if not REG_DIR.is_dir():
+        return []
+    out = []
+    for f in sorted(REG_DIR.glob("*.json")):
+        try:
+            out.append(json.loads(f.read_text()))
+        except Exception:
+            pass
+    return out
+
+
+def load_project(name):
+    p = reg_path(name)
+    return json.loads(p.read_text()) if p.is_file() else None
+
+
+def save_project(rec):
+    REG_DIR.mkdir(parents=True, exist_ok=True)
+    rec["last_used"] = datetime.now().isoformat(timespec="seconds")
+    reg_path(rec["name"]).write_text(json.dumps(rec, indent=2) + "\n")
+
+
+# --- Plane ---
+def plane(method, path, body=None):
+    if not (PLANE_API_URL and ADMIN_PAT):
+        return None, None
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(PLANE_API_URL + path, data=data, method=method)
+    req.add_header("X-Api-Key", ADMIN_PAT)
+    if data:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"null")
+        except Exception:
+            return e.code, None
+    except Exception as e:
+        print(f"  warn: Plane API error: {e}", file=sys.stderr)
+        return None, None
+
+
+def ensure_plane(rec):
+    """Ensure the Plane project exists and the roster are members. Idempotent.
+
+    Plane rejects special characters in project *names*, so the display name is
+    sanitised (hyphens/underscores -> spaces). Membership is reconciled here too,
+    which repairs the resume case: `auth init` only grants on first PAT mint, so
+    a project created after the agents were provisioned would otherwise have no
+    members.
+    """
+    key, name = rec["plane_project_key"], rec["name"]
+    if not (PLANE_API_URL and ADMIN_PAT):
+        print("  warn: no PLANE_ADMIN_PAT — skipping Plane setup "
+              "(agents still launch; tickets need a project).", file=sys.stderr)
+        return
+    st, data = plane("GET", f"/api/v1/workspaces/{WORKSPACE}/projects/")
+    items = (data or {}).get("results", data) if isinstance(data, dict) else (data or [])
+    proj = next((p for p in items if p.get("identifier") == key), None)
+    if not proj:
+        safe = re.sub(r"[^A-Za-z0-9 ]+", " ", name).strip() or key.lower()
+        st, proj = plane("POST", f"/api/v1/workspaces/{WORKSPACE}/projects/",
+                         {"name": safe, "identifier": key})
+        if st != 201:
+            print(f"  warn: could not create Plane project {key} (HTTP {st})", file=sys.stderr)
+            return
+        print(f"  created Plane project {key}", file=sys.stderr)
+    pid = proj["id"]
+    # reconcile membership for any roster agent who's a workspace member but not
+    # yet a project member (skips agents not provisioned yet — those get added by
+    # swarm-team's auth init on first launch).
+    _, wm = plane("GET", f"/api/v1/workspaces/{WORKSPACE}/members/")
+    wlist = wm if isinstance(wm, list) else (wm or {}).get("results", [])
+    uuid_by_email = {m.get("email"): m.get("id") for m in wlist}
+    _, pm = plane("GET", f"/api/v1/workspaces/{WORKSPACE}/projects/{pid}/members/")
+    plist = pm if isinstance(pm, list) else (pm or {}).get("results", [])
+    already = {m.get("member") for m in plist} | {m.get("id") for m in plist}
+    for agent in rec["roster"]:
+        uid = uuid_by_email.get(agent["email"])
+        if uid and uid not in already:
+            st, _ = plane("POST", f"/api/v1/workspaces/{WORKSPACE}/projects/{pid}/members/",
+                          {"member": uid, "role": 15})
+            if st == 201:
+                print(f"  granted {agent['email']} -> {key}", file=sys.stderr)
+
+
+# --- launch ---
+def launch(rec):
+    save_project(rec)
+    ensure_plane(rec)
+    print(f"launching '{rec['name']}' ({rec['dir']}) ...", file=sys.stderr)
+    # swarm-team provisions identities (idempotent) and lays out the panes.
+    subprocess.run(["swarm-team", rec["dir"], rec["slug"]], check=False)
+
+
+def make_record(name, slug, dir_):
+    return {
+        "name": name,
+        "slug": slug,
+        "dir": str(dir_),
+        "workspace": WORKSPACE,
+        "plane_project_key": slug.upper(),
+        "roster": roster_for(slug),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+# --- commands ---
+def cmd_resume(name):
+    rec = load_project(name)
+    if not rec:
+        return False
+    if not Path(rec["dir"]).is_dir():
+        print(f"warn: {rec['dir']} no longer exists; fix the path or `swarm rm {name}`.",
+              file=sys.stderr)
+        return True
+    launch(rec)
+    return True
+
+
+def cmd_create(name, slug=None):
+    slug = slug or slugify(name)
+    if not slug:
+        print("error: could not derive a slug; pass one.", file=sys.stderr)
+        return
+    dir_ = PROJECTS_ROOT / name
+    dir_.mkdir(parents=True, exist_ok=True)
+    if not (dir_ / ".git").is_dir():
+        subprocess.run(["git", "init", "-q", str(dir_)], check=False)
+    readme = dir_ / "README.md"
+    if not readme.exists():
+        readme.write_text(f"# {name}\n")
+    launch(make_record(name, slug, dir_))
+
+
+def cmd_attach(dir_, slug=None):
+    dir_ = Path(dir_)
+    if not dir_.is_dir():
+        print(f"error: {dir_} is not a directory.", file=sys.stderr)
+        return
+    name = dir_.name
+    slug = slug or slugify(name)
+    launch(make_record(name, slug, dir_))
+
+
+def cmd_ls():
+    projs = list_projects()
+    if not projs:
+        print("no projects registered yet.")
+        return
+    for p in projs:
+        print(f"  {p['name']:<24} {p['plane_project_key']:<12} {p['dir']}"
+              f"   (last: {p.get('last_used','-')})")
+
+
+def candidate_dirs():
+    """Attachable dirs under PROJECTS_ROOT: top-level entries, plus git repos one
+    level deeper — so projects nested in a grouping dir (e.g. Embers/<service>)
+    are reachable, not just top-level repos."""
+    if not PROJECTS_ROOT.is_dir():
+        return []
+    out = []
+    for top in sorted(PROJECTS_ROOT.iterdir()):
+        if not top.is_dir() or top.name.startswith("."):
+            continue
+        if (top / ".git").is_dir():
+            out.append(top)
+            continue
+        try:
+            nested = [d for d in sorted(top.iterdir())
+                      if d.is_dir() and not d.name.startswith(".") and (d / ".git").is_dir()]
+        except OSError:
+            nested = []
+        out.extend(nested if nested else [top])
+    return out
+
+
+def unregistered_dirs():
+    registered = {p["dir"] for p in list_projects()}
+    return [d for d in candidate_dirs() if str(d) not in registered]
+
+
+def cmd_pick():
+    projs = list_projects()
+    print("\n  Swarm — pick a project\n")
+    for i, p in enumerate(projs, 1):
+        print(f"   {i}) {p['name']}  ({p['plane_project_key']})  {p['dir']}")
+    print("   n) new project")
+    print("   a) attach an existing directory")
+    print("   q) quit\n")
+    choice = input("  > ").strip().lower()
+    if choice == "q" or choice == "":
+        return
+    if choice == "n":
+        name = input("  new project name: ").strip()
+        if name:
+            cmd_create(name)
+        return
+    if choice == "a":
+        dirs = unregistered_dirs()
+        if not dirs:
+            print("  no unregistered directories under /root/Development.")
+            return
+        for i, d in enumerate(dirs, 1):
+            try:
+                label = d.relative_to(PROJECTS_ROOT)
+            except ValueError:
+                label = d.name
+            print(f"   {i}) {label}")
+        sel = input("  attach which #: ").strip()
+        if sel.isdigit() and 1 <= int(sel) <= len(dirs):
+            cmd_attach(dirs[int(sel) - 1])
+        return
+    if choice.isdigit() and 1 <= int(choice) <= len(projs):
+        cmd_resume(projs[int(choice) - 1]["name"])
+
+
+def main(argv):
+    if not argv:
+        cmd_pick()
+        return
+    cmd = argv[0]
+    if cmd == "ls":
+        cmd_ls()
+    elif cmd == "rm" and len(argv) > 1:
+        p = reg_path(argv[1])
+        if p.is_file():
+            p.unlink()
+            print(f"forgot '{argv[1]}' (dir + Plane untouched).")
+        else:
+            print(f"no such project '{argv[1]}'.")
+    elif cmd == "new" and len(argv) > 1:
+        cmd_create(argv[1], argv[2] if len(argv) > 2 else None)
+    elif cmd == "attach" and len(argv) > 1:
+        cmd_attach(argv[1], argv[2] if len(argv) > 2 else None)
+    else:
+        # bare name: resume if known, else offer to create/attach
+        if cmd_resume(cmd):
+            return
+        dir_ = PROJECTS_ROOT / cmd
+        if dir_.is_dir():
+            ans = input(f"'{cmd}' isn't registered but {dir_} exists. Attach it? [Y/n] ")
+            if ans.strip().lower() in ("", "y", "yes"):
+                cmd_attach(dir_)
+        else:
+            ans = input(f"'{cmd}' is new. Create {PROJECTS_ROOT / cmd}? [Y/n] ")
+            if ans.strip().lower() in ("", "y", "yes"):
+                cmd_create(cmd)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (KeyboardInterrupt, EOFError):
+        print()

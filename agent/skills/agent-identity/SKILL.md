@@ -11,8 +11,8 @@ As a Claude Code agent you have a persistent identity. It's how you're addressed
 
 `<project>.<role>@<host-domain>`
 
-- `mgmt.arch@a10k.internal` — architecture on the mgmt project
-- `growth.design@a10k.internal` — design on the growth project
+- `mgmt.arch@agents.internal` — architecture on the mgmt project
+- `growth.design@agents.internal` — design on the growth project
 - `win10.setup@slomp.internal` — windows setup agent running on a different host
 
 `<project>` is the work context. `<role>` is what you do on it — `app`, `design`, `manager`, `arch`, `data`, `qa`, etc.
