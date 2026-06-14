@@ -1,7 +1,5 @@
 {
-  "env": {
-    "NOMAD_ADDR": "http://192.168.88.2:4646"
-  },
+  "env": {},
   "permissions": {
     "allow": [
       "WebFetch(domain:*)",
@@ -11,9 +9,7 @@
     "ask": [
       "Bash(rm:*)"
     ],
-    "additionalDirectories": [
-      "/Users/tcdent/Work/cat"
-    ]
+    "additionalDirectories": []
   },
   "hooks": {
     "Notification": [
@@ -36,8 +32,9 @@
   },
   "alwaysThinkingEnabled": true,
   "promptSuggestionEnabled": false,
+  "spinnerTipsEnabled": false,
   "skipDangerousModePermissionPrompt": true,
   "skipWorkflowUsageWarning": true,
-  "remoteControlAtStartup": true,
+  "remoteControlAtStartup": false,
   "agentPushNotifEnabled": true
 }

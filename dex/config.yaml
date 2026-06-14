@@ -1,0 +1,40 @@
+# Dex config — SKETCH, verify keys against the pinned dexidp/dex version.
+#
+# Reconstructed from what agent-register actually calls: the gRPC password API
+# (ListPasswords/CreatePassword/UpdatePassword) and a static `agent-cli` client
+# used for ROPC-style login. The issuer is the in-network service URL and MUST
+# match DEX_ISSUER in secrets/agent.env.
+#
+# $AGENT_CLI_SECRET is expanded from the dex container's environment (Dex runs
+# os.ExpandEnv over the config). It is provided via env_file in compose.
+issuer: http://dex:5556/dex
+
+storage:
+  type: sqlite3
+  config:
+    file: /data/dex.db
+
+web:
+  http: 0.0.0.0:5556
+
+# REQUIRED — agent-register speaks plaintext gRPC (grpcurl -plaintext) here.
+grpc:
+  addr: 0.0.0.0:5557
+
+# REQUIRED — Create/Update/ListPasswords need the password DB.
+enablePasswordDB: true
+
+oauth2:
+  # ROPC-style password grant path used by `agent-tracker auth init` (it POSTs
+  # the Dex login form, so the local connector that renders that form is needed).
+  passwordConnector: local
+
+staticClients:
+  - id: agent-cli
+    name: Agent CLI
+    secret: $AGENT_CLI_SECRET        # MUST equal AGENT_CLI_SECRET in secrets/agent.env
+    public: false
+    redirectURIs:
+      - http://localhost/callback    # placeholder; agent-cli uses ROPC, not redirect
+  # Plane is also an OIDC client of Dex — its staticClient (with Plane's real
+  # callback URL) is added in Phase 5 once Plane's service URL is known.
