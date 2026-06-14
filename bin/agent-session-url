@@ -15,7 +15,7 @@
 #   agent-session-url <agent-id>           Print the URL
 #   agent-session-url <agent-id> --json    Structured metadata
 #
-# <agent-id>: bare (mgmt.arch) or fully-qualified (mgmt.arch@a10k.internal).
+# <agent-id>: bare (mgmt.arch) or fully-qualified (mgmt.arch@agents.internal).
 
 set -euo pipefail
 
@@ -197,7 +197,7 @@ Usage:
   agent-session-url <agent-id>           Print the agent's Remote Control URL
   agent-session-url <agent-id> --json    Structured metadata
 
-<agent-id>: bare (mgmt.arch) or fully-qualified (mgmt.arch@a10k.internal)
+<agent-id>: bare (mgmt.arch) or fully-qualified (mgmt.arch@agents.internal)
 
 Exit codes:
   0  URL (or JSON object) emitted on stdout

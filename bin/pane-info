@@ -4,7 +4,7 @@
 # target-pane can be %id, session:window.pane, or omitted for current.
 #
 # Output (one per line, easy to source or parse):
-#   identity=foo.bar@a10k.internal
+#   identity=foo.bar@agents.internal
 #   runner=grok|codex|claude|channel|shell|other
 #   cmd=grok
 #   title=...
@@ -14,6 +14,9 @@
 
 set -euo pipefail
 
+# Identity domain — single source of truth is $AGENT_DOMAIN (see agent-message).
+AGENT_DOMAIN="${AGENT_DOMAIN:-agents.internal}"
+
 target="${1:-$(tmux display-message -p '#{pane_id}')}"
 
 title=$(tmux display-message -p -t "$target" '#{pane_title}' 2>/dev/null || echo "")
@@ -21,7 +24,7 @@ cmd=$(tmux display-message -p -t "$target" '#{pane_current_command}' 2>/dev/null
 pane_addr=$(tmux display-message -p -t "$target" '#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null || echo "$target")
 
 # Extract identity using the exact same regex as agent-message
-identity=$(echo "$title" | grep -oE '[a-zA-Z0-9._-]+@a10k\.internal' | head -1 || true)
+identity=$(echo "$title" | grep -oE "[a-zA-Z0-9._-]+@${AGENT_DOMAIN//./\\.}" | head -1 || true)
 
 runner="$cmd"
 
@@ -47,8 +50,8 @@ elif [[ "$cmd" == "bash" ]]; then
 fi
 
 # Fallbacks
-if [[ -z "$identity" && "$title" == *"@a10k.internal"* ]]; then
-  identity=$(echo "$title" | grep -oE '[a-zA-Z0-9._-]+@a10k\.internal' | head -1 || true)
+if [[ -z "$identity" && "$title" == *"@${AGENT_DOMAIN}"* ]]; then
+  identity=$(echo "$title" | grep -oE "[a-zA-Z0-9._-]+@${AGENT_DOMAIN//./\\.}" | head -1 || true)
 fi
 
 if [[ -z "$runner" ]]; then

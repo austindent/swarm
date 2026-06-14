@@ -6,9 +6,9 @@
 #   agent-register --restore <identity>   # reset the password for an existing identity
 #                                         # (preserves user_id, and thus historical attribution)
 #
-# Creates ~/.agents/<identity>@a10k.internal/identity.env with credentials that
+# Creates ~/.agents/<identity>@agents.internal/identity.env with credentials that
 # identify this agent to Dex. After running, launch Claude Code with:
-#   claude --name "<identity>@a10k.internal"
+#   claude --name "<identity>@agents.internal"
 #
 # System deps (installed once, not bootstrapped by this script):
 #   grpcurl      brew install grpcurl
@@ -23,8 +23,12 @@
 set -euo pipefail
 
 # --- embedded config ---
-DEX_GRPC="192.168.88.3:5557"
-DEX_ISSUER="https://id.a10k.co"
+# Dex endpoints. Defaults target the in-network Compose service (dex:5557 /
+# http://dex:5556/dex). $DEX_GRPC / $DEX_ISSUER from the environment win here,
+# and ~/.env (sourced below) overrides both — see the `source` near the secrets
+# block. Keep these as fallbacks so a bare shell still resolves to the cluster.
+DEX_GRPC="${DEX_GRPC:-dex:5557}"
+DEX_ISSUER="${DEX_ISSUER:-http://dex:5556/dex}"
 PROTO="$HOME/.config/bin/dex.proto"
 
 # Help is answerable on a fresh machine — handle it before any validation

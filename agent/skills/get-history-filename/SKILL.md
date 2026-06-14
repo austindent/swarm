@@ -34,7 +34,7 @@ Claude Code stores each session's transcript at:
 ~/.claude/projects/<sanitized-cwd>/<session-uuid>.jsonl
 ```
 
-- **`<sanitized-cwd>`** — the agent's current working directory with every `/` replaced by `-`. So `/home/slomp` → `-home-slomp`, and `/Users/tcdent/Work/uptime` → `-Users-tcdent-Work-uptime`. (The mapping is lossy: two different sessions launched from the same cwd land in the *same* dir, and unusual characters may be sanitized too — so confirm by mtime/content, see Caveats.)
+- **`<sanitized-cwd>`** — the agent's current working directory with every `/` replaced by `-`. So `/home/you` → `-home-you`, and `/Users/you/Work/uptime` → `-Users-you-Work-uptime`. (The mapping is lossy: two different sessions launched from the same cwd land in the *same* dir, and unusual characters may be sanitized too — so confirm by mtime/content, see Caveats.)
 - **`<session-uuid>.jsonl`** — one file per session. Claude **reopens-and-appends** on each write rather than holding the fd open, so the file will *not* show up in `/proc/<pid>/fd` — you identify the live one by recent mtime.
 
 ### The chain, pane → file

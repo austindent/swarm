@@ -43,7 +43,7 @@ When the user or another Claude refers to "foo 6" or "pane 6", they mean
 agent-message whoami
 ```
 
-Output: your identity, e.g. `mgmt.arch@a10k.internal` or `win10.setup@slomp.internal` (the domain varies per host — see the `agent-identity` skill). Falls back to your tmux address like `foo:2.6` if your pane isn't tagged with an identity.
+Output: your identity, e.g. `mgmt.arch@agents.internal` or `win10.setup@slomp.internal` (the domain varies per host — see the `agent-identity` skill). Falls back to your tmux address like `foo:2.6` if your pane isn't tagged with an identity.
 
 ## Discovery
 
@@ -63,8 +63,8 @@ Example output:
 ```
   foo:2.1                              claude
   foo:2.2                              bash
-  foo.backend@a10k.internal            claude (you)
-  foo.frontend@a10k.internal           claude
+  foo.backend@agents.internal            claude (you)
+  foo.frontend@agents.internal           claude
   foo:2.6                              bash
   foo:2.9                              nvim
 ```
@@ -90,19 +90,19 @@ The command handles:
 
 Example:
 ```bash
-agent-message send foo.backend@a10k.internal "We need the lock_key feature for per-user task serialization. Can you read the worker pool and propose an implementation? Reply to me."
+agent-message send foo.backend@agents.internal "We need the lock_key feature for per-user task serialization. Can you read the worker pool and propose an implementation? Reply to me."
 ```
 
 The recipient sees:
 ```
-[foo.frontend@a10k.internal->foo.backend@a10k.internal] We need the lock_key feature for per-user task serialization. Can you read the worker pool and propose an implementation? Reply to me.
+[foo.frontend@agents.internal->foo.backend@agents.internal] We need the lock_key feature for per-user task serialization. Can you read the worker pool and propose an implementation? Reply to me.
 ```
 
 ### Multiline Messages
 
 Multiline messages work naturally:
 ```bash
-agent-message send foo.backend@a10k.internal "Summary of changes:
+agent-message send foo.backend@agents.internal "Summary of changes:
 - Added lock_key parameter to pool.add_task()
 - Tasks with the same lock_key are serialized
 - Different lock_keys run in parallel
@@ -113,7 +113,7 @@ Please review and let me know if this matches your needs."
 
 If your message is more than a few lines write a tmp file and `$(cat ...)` it into the message body. This helps with difficult shell escapes as well. Drop your files in `/tmp/agent-message/<your.username>/<string>.txt` so that the other agent on the system can read it. Include a brief sunnary prefix along with the detailed message body.
 ```bash
-agent-message send foo.backend@a10k.internal "Updated specs for the product refactor:
+agent-message send foo.backend@agents.internal "Updated specs for the product refactor:
 - I am concerned about the viabiilty of Feature A.
 - The Feature B spec is well grounded in existing conventions.
 - Still waiting for your response on my previous message.
